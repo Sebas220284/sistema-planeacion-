@@ -83,6 +83,34 @@ function asegurarColumnas() {
            updated_by UUID REFERENCES users(id),
            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+         );
+
+         CREATE TABLE IF NOT EXISTS pp_arbolproblemas (
+           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+           programa_id UUID UNIQUE NOT NULL REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
+           problema_central TEXT,
+           efectos JSONB NOT NULL DEFAULT '[]'::jsonb,
+           causas JSONB NOT NULL DEFAULT '[]'::jsonb,
+           created_by UUID REFERENCES users(id),
+           updated_by UUID REFERENCES users(id),
+           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           CONSTRAINT chk_pp_arbol_efectos_array CHECK (jsonb_typeof(efectos) = 'array' AND jsonb_array_length(efectos) <= 5),
+           CONSTRAINT chk_pp_arbol_causas_array CHECK (jsonb_typeof(causas) = 'array' AND jsonb_array_length(causas) <= 5)
+         );
+
+         CREATE TABLE IF NOT EXISTS pp_arbolobjetivos (
+           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+           programa_id UUID UNIQUE NOT NULL REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
+           objetivo_central TEXT,
+           fines JSONB NOT NULL DEFAULT '[]'::jsonb,
+           medios JSONB NOT NULL DEFAULT '[]'::jsonb,
+           created_by UUID REFERENCES users(id),
+           updated_by UUID REFERENCES users(id),
+           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           CONSTRAINT chk_pp_arbolobj_fines_array CHECK (jsonb_typeof(fines) = 'array' AND jsonb_array_length(fines) <= 5),
+           CONSTRAINT chk_pp_arbolobj_medios_array CHECK (jsonb_typeof(medios) = 'array' AND jsonb_array_length(medios) <= 5)
          );`
       )
       .catch((err) => {
@@ -229,7 +257,7 @@ async function sincronizarVinculacionEstrategica(client, programaId, vincInput, 
 const CAMPOS_PROBLEMA_PUBLICO = [
   "problema_publico_d", "poblacion_afectada", "ubicacion_territorial",
   "magnitud", "unidad_medida", "fuentes_informacion", "periodo",
-  "antecedentes", "causas_preliminares", "efectos_preliminares", "justificacion"
+  "antecedentes", "causas_preliminares", "efectos_preliminares", "problema_central", "objetivo_central", "justificacion"
 ]
 
 function extraerProblemaPublico(body) {
@@ -302,6 +330,192 @@ async function sincronizarProblemaPublico(client, programaId, probInput, userId)
       merged.antecedentes, merged.causas_preliminares, merged.efectos_preliminares, merged.justificacion,
       userId || null
     ]
+  )
+}
+
+function normalizarRamasArbol(arr, childKey, prefijo) {
+  if (!Array.isArray(arr)) return null
+  return arr.map((item, idx) => {
+    const rawChildren = Array.isArray(item?.[childKey])
+      ? item[childKey]
+      : (Array.isArray(item?.indirectos) ? item.indirectos : (Array.isArray(item?.indirectas) ? item.indirectas : []))
+    const hijos = rawChildren.map((sub, sIdx) => ({
+      id: sub?.id || `${prefijo}${idx + 1}-${sIdx + 1}`,
+      orden: sIdx + 1,
+      descripcion: typeof sub === "string" ? String(sub).trim() : String(sub?.descripcion ?? "").trim()
+    }))
+    return {
+      id: item?.id || `${prefijo}${idx + 1}`,
+      orden: idx + 1,
+      descripcion: typeof item === "string" ? String(item).trim() : String(item?.descripcion ?? "").trim(),
+      [childKey]: hijos
+    }
+  })
+}
+
+function extraerArbolProblemas(body) {
+  const b = body || {}
+  const out = {}
+  if ("problema_central" in b) out.problema_central = vacio(b.problema_central)
+  if ("arbol_efectos" in b || "efectos" in b) {
+    const src = "arbol_efectos" in b ? b.arbol_efectos : b.efectos
+    if (Array.isArray(src)) out.efectos = normalizarRamasArbol(src, "indirectos", "e")
+  }
+  if ("arbol_causas" in b || "causas" in b) {
+    const src = "arbol_causas" in b ? b.arbol_causas : b.causas
+    if (Array.isArray(src)) out.causas = normalizarRamasArbol(src, "indirectas", "c")
+  }
+  return out
+}
+
+function validarArbolProblemas(arbol) {
+  const errores = []
+  if (!arbol) return errores
+  if (Array.isArray(arbol.efectos)) {
+    if (arbol.efectos.length > 5) errores.push("El Árbol de Problemas admite máximo 5 efectos directos.")
+    arbol.efectos.forEach((ef, i) => {
+      const ind = ef.indirectos || []
+      if (ind.length > 2) errores.push(`El Efecto Directo ${i + 1} admite máximo 2 efectos indirectos.`)
+    })
+  }
+  if (Array.isArray(arbol.causas)) {
+    if (arbol.causas.length > 5) errores.push("El Árbol de Problemas admite máximo 5 causas directas.")
+    arbol.causas.forEach((ca, i) => {
+      const ind = ca.indirectas || []
+      if (ind.length > 2) errores.push(`La Causa Directa ${i + 1} admite máximo 2 causas indirectas.`)
+    })
+  }
+  return errores
+}
+
+async function sincronizarArbolProblemas(client, programaId, arbolInput, userId) {
+  if (!arbolInput || Object.keys(arbolInput).length === 0) return
+
+  const prevRes = await client.query(
+    `SELECT problema_central, efectos, causas
+       FROM pp_arbolproblemas
+      WHERE programa_id = $1`,
+    [programaId]
+  )
+  const prev = prevRes.rows[0] || {}
+  const problemaCentral = ("problema_central" in arbolInput) ? arbolInput.problema_central : (prev.problema_central ?? null)
+  const efectos = ("efectos" in arbolInput) ? arbolInput.efectos : (Array.isArray(prev.efectos) ? prev.efectos : [])
+  const causas = ("causas" in arbolInput) ? arbolInput.causas : (Array.isArray(prev.causas) ? prev.causas : [])
+
+  await client.query(
+    `INSERT INTO pp_arbolproblemas (
+       programa_id, problema_central, efectos, causas,
+       created_by, updated_by, updated_at
+     ) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $5, NOW())
+     ON CONFLICT (programa_id) DO UPDATE SET
+       problema_central = EXCLUDED.problema_central,
+       efectos = EXCLUDED.efectos,
+       causas = EXCLUDED.causas,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [programaId, problemaCentral, JSON.stringify(efectos), JSON.stringify(causas), userId || null]
+  )
+
+  // Mantener sincronizados los arreglos planos de programas_presupuestarios para compatibilidad con la ficha
+  const efDir = efectos.map((e) => e.descripcion).filter(Boolean)
+  const efInd = efectos.flatMap((e) => (e.indirectos || []).map((x) => x.descripcion).filter(Boolean))
+  const caDir = causas.map((c) => c.descripcion).filter(Boolean)
+  const caInd = causas.flatMap((c) => (c.indirectas || []).map((x) => x.descripcion).filter(Boolean))
+
+  await client.query(
+    `UPDATE programas_presupuestarios
+        SET problema_central = $1,
+            efectos_directos = $2,
+            efectos_indirectos = $3,
+            causas_directas = $4,
+            causas_indirectas = $5,
+            updated_by = $6,
+            updated_at = NOW()
+      WHERE id = $7`,
+    [problemaCentral, efDir, efInd, caDir, caInd, userId || null, programaId]
+  )
+}
+
+function extraerArbolObjetivos(body) {
+  const b = body || {}
+  const out = {}
+  if ("objetivo_central" in b) out.objetivo_central = vacio(b.objetivo_central)
+  if ("arbol_fines" in b || "fines" in b) {
+    const src = "arbol_fines" in b ? b.arbol_fines : b.fines
+    if (Array.isArray(src)) out.fines = normalizarRamasArbol(src, "indirectos", "f")
+  }
+  if ("arbol_medios" in b || "medios" in b) {
+    const src = "arbol_medios" in b ? b.arbol_medios : b.medios
+    if (Array.isArray(src)) out.medios = normalizarRamasArbol(src, "indirectos", "m")
+  }
+  return out
+}
+
+function validarArbolObjetivos(arbolObj) {
+  const errores = []
+  if (!arbolObj) return errores
+  if (Array.isArray(arbolObj.fines)) {
+    if (arbolObj.fines.length > 5) errores.push("El Árbol de Objetivos admite máximo 5 fines directos.")
+    arbolObj.fines.forEach((f, i) => {
+      const ind = f.indirectos || []
+      if (ind.length > 2) errores.push(`El Fin Directo ${i + 1} admite máximo 2 fines indirectos.`)
+    })
+  }
+  if (Array.isArray(arbolObj.medios)) {
+    if (arbolObj.medios.length > 5) errores.push("El Árbol de Objetivos admite máximo 5 medios directos.")
+    arbolObj.medios.forEach((m, i) => {
+      const ind = m.indirectos || []
+      if (ind.length > 2) errores.push(`El Medio Directo ${i + 1} admite máximo 2 medios indirectos.`)
+    })
+  }
+  return errores
+}
+
+async function sincronizarArbolObjetivos(client, programaId, objInput, userId) {
+  if (!objInput || Object.keys(objInput).length === 0) return
+
+  const prevRes = await client.query(
+    `SELECT objetivo_central, fines, medios
+       FROM pp_arbolobjetivos
+      WHERE programa_id = $1`,
+    [programaId]
+  )
+  const prev = prevRes.rows[0] || {}
+  const objetivoCentral = ("objetivo_central" in objInput) ? objInput.objetivo_central : (prev.objetivo_central ?? null)
+  const fines = ("fines" in objInput) ? objInput.fines : (Array.isArray(prev.fines) ? prev.fines : [])
+  const medios = ("medios" in objInput) ? objInput.medios : (Array.isArray(prev.medios) ? prev.medios : [])
+
+  await client.query(
+    `INSERT INTO pp_arbolobjetivos (
+       programa_id, objetivo_central, fines, medios,
+       created_by, updated_by, updated_at
+     ) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $5, NOW())
+     ON CONFLICT (programa_id) DO UPDATE SET
+       objetivo_central = EXCLUDED.objetivo_central,
+       fines = EXCLUDED.fines,
+       medios = EXCLUDED.medios,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [programaId, objetivoCentral, JSON.stringify(fines), JSON.stringify(medios), userId || null]
+  )
+
+  // Mantener sincronizados los arreglos planos de programas_presupuestarios para compatibilidad con la ficha
+  const finDir = fines.map((f) => f.descripcion).filter(Boolean)
+  const finInd = fines.flatMap((f) => (f.indirectos || []).map((x) => x.descripcion).filter(Boolean))
+  const medDir = medios.map((m) => m.descripcion).filter(Boolean)
+  const medInd = medios.flatMap((m) => (m.indirectos || []).map((x) => x.descripcion).filter(Boolean))
+
+  await client.query(
+    `UPDATE programas_presupuestarios
+        SET objetivo_central = $1,
+            fines_directos = $2,
+            fines_indirectos = $3,
+            medios_directos = $4,
+            medios_indirectos = $5,
+            updated_by = $6,
+            updated_at = NOW()
+      WHERE id = $7`,
+    [objetivoCentral, finDir, finInd, medDir, medInd, userId || null, programaId]
   )
 }
 
@@ -676,11 +890,19 @@ async function cargarFicha(id) {
             COALESCE(pr.causas_preliminares, pp.causas_preliminares) AS causas_preliminares,
             COALESCE(pr.efectos_preliminares, pp.efectos_preliminares) AS efectos_preliminares,
             COALESCE(pr.justificacion, pp.justificacion_intervencion) AS justificacion,
+            COALESCE(ap.problema_central, pp.problema_central) AS problema_central,
+            COALESCE(ap.efectos, '[]'::jsonb) AS arbol_efectos,
+            COALESCE(ap.causas, '[]'::jsonb) AS arbol_causas,
+            COALESCE(ao.objetivo_central, pp.objetivo_central) AS objetivo_central,
+            COALESCE(ao.fines, '[]'::jsonb) AS arbol_fines,
+            COALESCE(ao.medios, '[]'::jsonb) AS arbol_medios,
             d.name AS dependencia
        FROM programas_presupuestarios pp
        LEFT JOIN pp_identificacion_general ig ON ig.programa_id = pp.id
        LEFT JOIN pp_vinculacion_estrategica ve ON ve.programa_id = pp.id
        LEFT JOIN pp_problema_publico pr ON pr.programa_id = pp.id
+       LEFT JOIN pp_arbolproblemas ap ON ap.programa_id = pp.id
+       LEFT JOIN pp_arbolobjetivos ao ON ao.programa_id = pp.id
        JOIN dependencies d ON d.id = pp.dependency_id
       WHERE pp.id = $1`, [id])
   if (!rows[0]) return null
@@ -789,6 +1011,8 @@ exports.guardarFicha = async (req, res) => {
     await sincronizarIdentificacionGeneral(client, req.params.id, u.id)
     await sincronizarVinculacionEstrategica(client, req.params.id, extraerVinculacion(body), u.id)
     await sincronizarProblemaPublico(client, req.params.id, extraerProblemaPublico(body), u.id)
+    await sincronizarArbolProblemas(client, req.params.id, extraerArbolProblemas(body), u.id)
+    await sincronizarArbolObjetivos(client, req.params.id, extraerArbolObjetivos(body), u.id)
     await guardarHijos(client, req.params.id, hijos)
     await client.query("COMMIT")
 
@@ -1112,11 +1336,19 @@ async function cargarCompleto(programaId) {
             COALESCE(pr.causas_preliminares, pp.causas_preliminares) AS causas_preliminares,
             COALESCE(pr.efectos_preliminares, pp.efectos_preliminares) AS efectos_preliminares,
             COALESCE(pr.justificacion, pp.justificacion_intervencion) AS justificacion,
+            COALESCE(ap.problema_central, pp.problema_central) AS problema_central,
+            COALESCE(ap.efectos, '[]'::jsonb) AS arbol_efectos,
+            COALESCE(ap.causas, '[]'::jsonb) AS arbol_causas,
+            COALESCE(ao.objetivo_central, pp.objetivo_central) AS objetivo_central,
+            COALESCE(ao.fines, '[]'::jsonb) AS arbol_fines,
+            COALESCE(ao.medios, '[]'::jsonb) AS arbol_medios,
             d.name AS dependencia
        FROM programas_presupuestarios pp
        LEFT JOIN pp_identificacion_general ig ON ig.programa_id = pp.id
        LEFT JOIN pp_vinculacion_estrategica ve ON ve.programa_id = pp.id
        LEFT JOIN pp_problema_publico pr ON pr.programa_id = pp.id
+       LEFT JOIN pp_arbolproblemas ap ON ap.programa_id = pp.id
+       LEFT JOIN pp_arbolobjetivos ao ON ao.programa_id = pp.id
        JOIN dependencies d ON d.id = pp.dependency_id
       WHERE pp.id = $1`,
     [programaId]
@@ -1457,7 +1689,9 @@ exports.crear = async (req, res) => {
       if (cat.rows[0]?.clave) campos.clave_programatica = cat.rows[0].clave
     }
 
-    const errores = validarCrud(campos, hijos, true)
+    const arbolInput = extraerArbolProblemas(req.body)
+    const arbolObjInput = extraerArbolObjetivos(req.body)
+    const errores = [...validarCrud(campos, hijos, true), ...validarArbolProblemas(arbolInput), ...validarArbolObjetivos(arbolObjInput)]
     if (errores.length) return res.status(400).json({ error: errores[0], errores })
 
     const cols = Object.keys(campos)
@@ -1476,6 +1710,8 @@ exports.crear = async (req, res) => {
     await sincronizarIdentificacionGeneral(client, id, u.id)
     await sincronizarVinculacionEstrategica(client, id, extraerVinculacion(req.body), u.id)
     await sincronizarProblemaPublico(client, id, extraerProblemaPublico(req.body), u.id)
+    await sincronizarArbolProblemas(client, id, arbolInput, u.id)
+    await sincronizarArbolObjetivos(client, id, arbolObjInput, u.id)
     await guardarHijosCrud(client, id, hijos)
     await client.query("COMMIT")
 
@@ -1519,7 +1755,9 @@ exports.actualizar = async (req, res) => {
       if (campos.estatus && !["borrador", "en_revision"].includes(campos.estatus)) delete campos.estatus
     }
 
-    const errores = validarCrud(campos, hijos, false)
+    const arbolInput = extraerArbolProblemas(req.body)
+    const arbolObjInput = extraerArbolObjetivos(req.body)
+    const errores = [...validarCrud(campos, hijos, false), ...validarArbolProblemas(arbolInput), ...validarArbolObjetivos(arbolObjInput)]
     if (errores.length) return res.status(400).json({ error: errores[0], errores })
 
     const cols = Object.keys(campos)
@@ -1537,6 +1775,8 @@ exports.actualizar = async (req, res) => {
     await sincronizarIdentificacionGeneral(client, req.params.id, u.id)
     await sincronizarVinculacionEstrategica(client, req.params.id, extraerVinculacion(req.body), u.id)
     await sincronizarProblemaPublico(client, req.params.id, extraerProblemaPublico(req.body), u.id)
+    await sincronizarArbolProblemas(client, req.params.id, arbolInput, u.id)
+    await sincronizarArbolObjetivos(client, req.params.id, arbolObjInput, u.id)
     await guardarHijosCrud(client, req.params.id, hijos)
     await client.query("COMMIT")
 

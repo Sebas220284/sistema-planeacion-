@@ -886,3 +886,115 @@ exports.reporteProyectosActividades = async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 };
+
+exports.reporteProgramasPartidas = async (req, res) => {
+  try {
+    const { anio, estado, user_id } = req.query;
+    const params = [];
+    let cWhere = "WHERE 1=1";
+
+    if (user_id) {
+      const userRes = await pool.query(
+        `SELECT r.name AS rol FROM users u LEFT JOIN roles r ON u.role_id = r.id WHERE u.id = $1`,
+        [user_id]
+      );
+      if (userRes.rows.length > 0 && userRes.rows[0].rol === "inversion_publica") {
+        params.push(user_id);
+        cWhere += ` AND p.dependency_id IN (SELECT dependency_id FROM user_dependencias_asignadas WHERE user_id = $${params.length})`;
+      }
+    }
+
+    if (anio && String(anio).toLowerCase() !== "todos") {
+      params.push(Number(anio));
+      cWhere += ` AND p.anio = $${params.length}`;
+    }
+
+    if (estado && String(estado).toLowerCase() !== "todos") {
+      if (String(estado).toLowerCase() === "proyeccion") {
+        cWhere += ` AND p.estado IN ('aprobado', 'enviado', 'rechazado')`;
+      } else {
+        params.push(estado);
+        cWhere += ` AND p.estado = $${params.length}`;
+      }
+    }
+
+    const [catPartidasRes, rowsRes] = await Promise.all([
+      pool.query(`SELECT clave, descripcion FROM cat_partidas ORDER BY clave`),
+      pool.query(
+        `SELECT
+           p.id AS proyecto_id,
+           p.folio,
+           p.nombre_proyecto,
+           p.anio,
+           p.estado,
+           ROUND(COALESCE(p.costo_total, 0)::numeric, 2) AS costo_total,
+           COALESCE(p.clave_programa, '') AS programa_clave,
+           COALESCE(cp.descripcion, 'Sin Programa Asignado') AS programa_desc,
+           COALESCE(da.grupo_id, p.dependency_id) AS dependency_id,
+           COALESCE(gd.name, d.name, 'Dependencia sin nombre') AS dependencia_nombre,
+           dp.id AS desglose_id,
+           dp.partida_clave,
+           COALESCE(dp.partida_desc, cpart.descripcion, dp.descripcion, '') AS partida_desc,
+           dp.grupo_nombre,
+           dp.descripcion AS concepto_desc,
+           ROUND(COALESCE(dp.importe_sin_iva, 0)::numeric, 2) AS importe_sin_iva,
+           ROUND(COALESCE(dp.importe_con_iva, 0)::numeric, 2) AS importe_con_iva
+         FROM cip_proyectos p
+         LEFT JOIN cat_programas cp ON cp.clave = p.clave_programa
+         LEFT JOIN dependencies d ON d.id = p.dependency_id
+         LEFT JOIN dep_agrupaciones da ON da.dependency_id = p.dependency_id
+         LEFT JOIN dependencies gd ON gd.id = da.grupo_id
+         LEFT JOIN cip_desglose_presupuesto dp ON dp.proyecto_id = p.id
+         LEFT JOIN cat_partidas cpart ON cpart.clave = dp.partida_clave
+         ${cWhere}
+         ORDER BY COALESCE(p.clave_programa, 'ZZZ'), COALESCE(gd.name, d.name), p.nombre_proyecto, dp.partida_clave, dp.orden`,
+        params
+      ),
+    ]);
+
+    const proyectosMap = new Map();
+    for (const row of rowsRes.rows) {
+      if (!proyectosMap.has(row.proyecto_id)) {
+        proyectosMap.set(row.proyecto_id, {
+          id: row.proyecto_id,
+          folio: row.folio || "",
+          nombre_proyecto: row.nombre_proyecto || "Proyecto sin nombre",
+          anio: row.anio,
+          estado: row.estado || "",
+          costo_total: Number(row.costo_total || 0),
+          programa_clave: row.programa_clave || "SIN-PROG",
+          programa_desc: row.programa_desc || "Sin Programa Asignado",
+          dependency_id: row.dependency_id,
+          dependencia_nombre: row.dependencia_nombre,
+          partidas: [],
+        });
+      }
+
+      if (row.desglose_id) {
+        proyectosMap.get(row.proyecto_id).partidas.push({
+          id: row.desglose_id,
+          partida_clave: row.partida_clave || "",
+          partida_desc: row.partida_desc || "",
+          grupo_nombre: row.grupo_nombre || "",
+          descripcion: row.concepto_desc || "",
+          importe_sin_iva: Number(row.importe_sin_iva || 0),
+          importe_con_iva: Number(row.importe_con_iva || 0),
+        });
+      }
+    }
+
+    res.json({
+      reporte: "Programas Presupuestarios por Capítulo y Partida",
+      generado: new Date().toISOString(),
+      filtros: {
+        anio: anio || "todos",
+        estado: estado || "todos",
+      },
+      catalogo_partidas: catPartidasRes.rows,
+      proyectos: Array.from(proyectosMap.values()),
+    });
+  } catch (e) {
+    console.error("Error en reporteProgramasPartidas:", e);
+    res.status(500).json({ error: e.message });
+  }
+};

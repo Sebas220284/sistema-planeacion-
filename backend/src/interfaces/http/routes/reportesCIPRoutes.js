@@ -10,5 +10,6 @@ router.get("/cip/reporteLineasAccion", ctrl.reporteLineasAccion)
 
 router.get("/cip/reportePorPrograma", ctrl.reportePorPrograma)
 router.get("/cip/reporteProyectosActividades", ctrl.reporteProyectosActividades)
+router.get("/cip/reporteProgramasPartidas", ctrl.reporteProgramasPartidas)
 
 module.exports = router
