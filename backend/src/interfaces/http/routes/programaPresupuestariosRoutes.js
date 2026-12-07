@@ -7,6 +7,8 @@ router.get("/prefill", c.prefill)
 router.get("/catalogos", c.catalogos)
 router.get("/catalogos/unidades-responsables/:dependency_id", c.unidadesResponsables)
 router.get("/catalogos/vinculacion/:dependency_id", c.catalogosVinculacion)
+router.get("/catalogos/cips/:dependency_id", c.cipsPorDependencia)
+router.get("/catalogos/presupuesto-cip/:dependency_id", c.presupuestoCipPorCapitulo)
 router.get("/vinculacion/lineas", c.lineasDisponibles)
 router.get("/vinculacion", c.vinculacion)
 

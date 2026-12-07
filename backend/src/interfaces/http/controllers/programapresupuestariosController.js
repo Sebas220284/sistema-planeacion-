@@ -1,126 +1,12 @@
 const pool = require("../../../database/postgres")
 
-const ROLES_TODAS = ["admin", "planeacion", "planeacion_estrategica"]
-const ROLES_VALIDACION = ["admin", "planeacion", "planeacion_estrategica"] 
+const ROLES_TODAS = ["admin", "superadmin", "planeacion", "planeacion_estrategica", "estrategica"]
+const ROLES_VALIDACION = ["admin", "superadmin", "planeacion", "planeacion_estrategica", "estrategica"]
 const ROL_DEPENDENCIA = "dependencias"
 
 // Roles usados por el CRUD (listar/crear/actualizar/eliminar) que consume el frontend actual
-const ROLES_TODAS_DEPENDENCIAS = ["admin", "planeacion", "planeacion_estrategica"] // editan cualquier programa
+const ROLES_TODAS_DEPENDENCIAS = ["admin", "superadmin", "planeacion", "planeacion_estrategica", "estrategica"] // editan cualquier programa
 const ROLES_DEPENDENCIA = [ROL_DEPENDENCIA]
-
-// Asegura que exista la tabla pp_identificacion_general y las columnas instrumento_diseno e isd.
-let _columnasAseguradas = null
-function asegurarColumnas() {
-  if (!_columnasAseguradas) {
-    _columnasAseguradas = pool
-      .query(
-        `ALTER TABLE programas_presupuestarios
-           ADD COLUMN IF NOT EXISTS instrumento_diseno TEXT,
-           ADD COLUMN IF NOT EXISTS isd VARCHAR(10);
-
-         CREATE TABLE IF NOT EXISTS pp_identificacion_general (
-           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-           programa_id UUID UNIQUE REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
-           nombre TEXT NOT NULL,
-           clave_programatica TEXT,
-           modalidad_programatica TEXT,
-           dependency_id UUID NOT NULL REFERENCES dependencies(id) ON DELETE RESTRICT,
-           unidad_responsable TEXT,
-           area_ejecutora TEXT,
-           ejercicio_fiscal INTEGER NOT NULL CHECK (ejercicio_fiscal BETWEEN 2024 AND 2100),
-           fecha_elaboracion DATE,
-           responsable_integracion TEXT,
-           cargo TEXT,
-           correo_institucional TEXT,
-           telefono_institucional TEXT,
-           instrumento_diseno TEXT,
-           isd VARCHAR(10),
-           estatus TEXT NOT NULL DEFAULT 'borrador' CHECK (estatus IN ('borrador', 'en_revision', 'validado', 'rechazado')),
-           created_by UUID REFERENCES users(id),
-           updated_by UUID REFERENCES users(id),
-           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-         );
-
-         CREATE TABLE IF NOT EXISTS pp_vinculacion_estrategica (
-           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-           programa_id UUID UNIQUE NOT NULL REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
-           planning_template_id UUID REFERENCES planning_templates(id) ON DELETE SET NULL,
-           strategy_id UUID REFERENCES strategies(id) ON DELETE SET NULL,
-           eje_rector TEXT,
-           eje_transversal TEXT,
-           politica_publica TEXT,
-           objetivo_estrategico TEXT,
-           estrategia TEXT,
-           linea_accion TEXT,
-           ods TEXT,
-           instrumento_pnd TEXT,
-           instrumento_ped TEXT,
-           programa_derivado TEXT,
-           objetivo_vinculado TEXT,
-           contribucion TEXT,
-           created_by UUID REFERENCES users(id),
-           updated_by UUID REFERENCES users(id),
-           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-         );
-
-         CREATE TABLE IF NOT EXISTS pp_problema_publico (
-           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-           programa_id UUID UNIQUE NOT NULL REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
-           problema_publico_d TEXT,
-           poblacion_afectada TEXT,
-           ubicacion_territorial TEXT,
-           magnitud NUMERIC,
-           unidad_medida TEXT,
-           fuentes_informacion TEXT,
-           periodo VARCHAR(50),
-           antecedentes TEXT,
-           causas_preliminares TEXT,
-           efectos_preliminares TEXT,
-           justificacion TEXT,
-           created_by UUID REFERENCES users(id),
-           updated_by UUID REFERENCES users(id),
-           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-         );
-
-         CREATE TABLE IF NOT EXISTS pp_arbolproblemas (
-           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-           programa_id UUID UNIQUE NOT NULL REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
-           problema_central TEXT,
-           efectos JSONB NOT NULL DEFAULT '[]'::jsonb,
-           causas JSONB NOT NULL DEFAULT '[]'::jsonb,
-           created_by UUID REFERENCES users(id),
-           updated_by UUID REFERENCES users(id),
-           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           CONSTRAINT chk_pp_arbol_efectos_array CHECK (jsonb_typeof(efectos) = 'array' AND jsonb_array_length(efectos) <= 5),
-           CONSTRAINT chk_pp_arbol_causas_array CHECK (jsonb_typeof(causas) = 'array' AND jsonb_array_length(causas) <= 5)
-         );
-
-         CREATE TABLE IF NOT EXISTS pp_arbolobjetivos (
-           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-           programa_id UUID UNIQUE NOT NULL REFERENCES programas_presupuestarios(id) ON DELETE CASCADE,
-           objetivo_central TEXT,
-           fines JSONB NOT NULL DEFAULT '[]'::jsonb,
-           medios JSONB NOT NULL DEFAULT '[]'::jsonb,
-           created_by UUID REFERENCES users(id),
-           updated_by UUID REFERENCES users(id),
-           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-           CONSTRAINT chk_pp_arbolobj_fines_array CHECK (jsonb_typeof(fines) = 'array' AND jsonb_array_length(fines) <= 5),
-           CONSTRAINT chk_pp_arbolobj_medios_array CHECK (jsonb_typeof(medios) = 'array' AND jsonb_array_length(medios) <= 5)
-         );`
-      )
-      .catch((err) => {
-        _columnasAseguradas = null
-        console.error("[PP] Error asegurando pp_identificacion_general / columnas:", err)
-      })
-  }
-  return _columnasAseguradas
-}
-asegurarColumnas()
 
 async function sincronizarIdentificacionGeneral(client, programaId, userId) {
   const { rows } = await client.query(
@@ -519,6 +405,537 @@ async function sincronizarArbolObjetivos(client, programaId, objInput, userId) {
   )
 }
 
+function parseCalificacionAlternativa(v) {
+  if (v === null || v === undefined || String(v).trim() === "") return null
+  const s = String(v).trim()
+  const match = s.match(/^(-?\d+)\s*(?:-.*)?$/)
+  if (match) return Number(match[1])
+  const n = Number(s)
+  return Number.isNaN(n) ? NaN : n
+}
+
+function parseBoolSiNo(v) {
+  if (typeof v === "boolean") return v
+  const s = String(v ?? "").trim().toLowerCase()
+  return s === "true" || s === "si" || s === "sí" || s === "1"
+}
+
+function extraerSeleccionAlternativas(body) {
+  const b = body || {}
+  const tieneAlgo =
+    "seleccion_alternativas" in b ||
+    "alternativas" in b ||
+    "alternativa_selec" in b ||
+    "alternativa_seleccionada" in b ||
+    "justificacion_tecnica" in b
+  if (!tieneAlgo) return {}
+
+  const out = {}
+  if ("seleccion_alternativas" in b || "alternativas" in b) {
+    const src = "seleccion_alternativas" in b ? b.seleccion_alternativas : b.alternativas
+    if (Array.isArray(src)) {
+      out.items = src
+        .map((r) => ({
+          alternativa: vacio(r?.alternativa),
+          tecnica: parseCalificacionAlternativa(r?.tecnica),
+          financiera: parseCalificacionAlternativa(r?.financiera),
+          operativa: parseCalificacionAlternativa(r?.operativa),
+          juridica: parseCalificacionAlternativa(r?.juridica),
+          social: parseCalificacionAlternativa(r?.social),
+          seleccionada: parseBoolSiNo(r?.seleccionada),
+        }))
+        .filter(
+          (r) =>
+            r.alternativa !== null ||
+            r.tecnica !== null ||
+            r.financiera !== null ||
+            r.operativa !== null ||
+            r.juridica !== null ||
+            r.social !== null ||
+            r.seleccionada
+        )
+    }
+  }
+  if ("alternativa_selec" in b) {
+    out.alternativa_selec = vacio(b.alternativa_selec)
+  } else if ("alternativa_seleccionada" in b) {
+    out.alternativa_selec = vacio(b.alternativa_seleccionada)
+  }
+  if ("justificacion_tecnica" in b) {
+    out.justificacion_tecnica = vacio(b.justificacion_tecnica)
+  }
+  return out
+}
+
+function validarSeleccionAlternativas(selInput) {
+  const errores = []
+  if (!selInput || Object.keys(selInput).length === 0) return errores
+  const criterios = ["tecnica", "financiera", "operativa", "juridica", "social"]
+  const items = Array.isArray(selInput.items) ? selInput.items : []
+  items.forEach((item, i) => {
+    for (const c of criterios) {
+      const val = item[c]
+      if (val !== null && (!Number.isInteger(val) || val < 1 || val > 3)) {
+        errores.push(`La calificación "${c}" en la alternativa ${i + 1} debe ser 1 (Baja), 2 (Media) o 3 (Alta).`)
+      }
+    }
+  })
+  return errores
+}
+
+async function sincronizarSeleccionAlternativas(client, programaId, selInput, userId) {
+  if (!selInput || Object.keys(selInput).length === 0) return
+
+  const prevRes = await client.query(
+    `SELECT alternativa_selec, justificacion_tecnica
+       FROM pp_seleccion_alternativas
+      WHERE programa_id = $1
+      ORDER BY seleccionada DESC, orden ASC
+      LIMIT 1`,
+    [programaId]
+  )
+  const prev = prevRes.rows[0] || {}
+  const alternativaSelec =
+    "alternativa_selec" in selInput ? selInput.alternativa_selec : (prev.alternativa_selec ?? null)
+  const justificacionTecnica =
+    "justificacion_tecnica" in selInput ? selInput.justificacion_tecnica : (prev.justificacion_tecnica ?? null)
+
+  if ("items" in selInput) {
+    const items = selInput.items || []
+    await client.query("DELETE FROM pp_seleccion_alternativas WHERE programa_id = $1", [programaId])
+
+    if (items.length === 0 && (alternativaSelec || justificacionTecnica)) {
+      await client.query(
+        `INSERT INTO pp_seleccion_alternativas (
+           programa_id, orden, alternativa, tecnica, financiera, operativa, juridica, social,
+           seleccionada, alternativa_selec, justificacion_tecnica, created_by, updated_by, updated_at
+         ) VALUES ($1, 1, NULL, NULL, NULL, NULL, NULL, NULL, FALSE, $2, $3, $4, $4, NOW())`,
+        [programaId, alternativaSelec, justificacionTecnica, userId || null]
+      )
+    } else {
+      for (let i = 0; i < items.length; i++) {
+        const r = items[i]
+        await client.query(
+          `INSERT INTO pp_seleccion_alternativas (
+             programa_id, orden, alternativa, tecnica, financiera, operativa, juridica, social,
+             seleccionada, alternativa_selec, justificacion_tecnica, created_by, updated_by, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, NOW())`,
+          [
+            programaId,
+            i + 1,
+            r.alternativa,
+            r.tecnica,
+            r.financiera,
+            r.operativa,
+            r.juridica,
+            r.social,
+            Boolean(r.seleccionada),
+            alternativaSelec,
+            justificacionTecnica,
+            userId || null,
+          ]
+        )
+      }
+    }
+
+    // Mantener sincronizada la tabla legacy pp_alternativas (requiere alternativa NOT NULL)
+    await client.query("DELETE FROM pp_alternativas WHERE programa_id = $1", [programaId])
+    const itemsConTexto = items.filter((r) => r.alternativa)
+    for (let i = 0; i < itemsConTexto.length; i++) {
+      const r = itemsConTexto[i]
+      await client.query(
+        `INSERT INTO pp_alternativas (programa_id, orden, alternativa, tecnica, financiera, operativa, juridica, social, seleccionada)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [programaId, i + 1, r.alternativa, r.tecnica, r.financiera, r.operativa, r.juridica, r.social, Boolean(r.seleccionada)]
+      )
+    }
+  } else {
+    const upd = await client.query(
+      `UPDATE pp_seleccion_alternativas
+          SET alternativa_selec = $1,
+              justificacion_tecnica = $2,
+              updated_by = $3,
+              updated_at = NOW()
+        WHERE programa_id = $4`,
+      [alternativaSelec, justificacionTecnica, userId || null, programaId]
+    )
+    if (upd.rowCount === 0 && (alternativaSelec || justificacionTecnica)) {
+      await client.query(
+        `INSERT INTO pp_seleccion_alternativas (
+           programa_id, orden, alternativa, tecnica, financiera, operativa, juridica, social,
+           seleccionada, alternativa_selec, justificacion_tecnica, created_by, updated_by, updated_at
+         ) VALUES ($1, 1, NULL, NULL, NULL, NULL, NULL, NULL, FALSE, $2, $3, $4, $4, NOW())`,
+        [programaId, alternativaSelec, justificacionTecnica, userId || null]
+      )
+    }
+  }
+
+  // Mantener sincronizados los campos resumen en programas_presupuestarios
+  await client.query(
+    `UPDATE programas_presupuestarios
+        SET alternativa_seleccionada = $1,
+            justificacion_tecnica = $2,
+            updated_by = $3,
+            updated_at = NOW()
+      WHERE id = $4`,
+    [alternativaSelec, justificacionTecnica, userId || null, programaId]
+  )
+}
+
+function normalizarComponentesDiseno(arr) {
+  if (!Array.isArray(arr)) return []
+  return arr.map((comp, idx) => {
+    const numComp = idx + 1
+    const rawActs = Array.isArray(comp?.actividades) ? comp.actividades : []
+    const actividades = rawActs.map((act, aIdx) => ({
+      id: act?.id || `act_${numComp}_${aIdx + 1}`,
+      numero: aIdx + 1,
+      nomenclatura: `Actividad ${numComp}.${aIdx + 1}`,
+      cip_id: vacio(act?.cip_id),
+      folio_cip: vacio(act?.folio_cip),
+      descripcion: typeof act === "string" ? String(act).trim() : String(act?.descripcion ?? "").trim(),
+    }))
+    return {
+      id: comp?.id || `comp_${numComp}`,
+      numero: numComp,
+      nomenclatura: `Componente ${numComp}`,
+      alternativa_id: vacio(comp?.alternativa_id),
+      alternativa_orden: comp?.alternativa_orden ? Number(comp.alternativa_orden) : null,
+      cip_id: vacio(comp?.cip_id),
+      folio_cip: vacio(comp?.folio_cip),
+      nombre: vacio(comp?.nombre) || "",
+      actividades,
+    }
+  })
+}
+
+function normalizarBienesDiseno(arr) {
+  if (!Array.isArray(arr)) return []
+  return arr.map((item, idx) => ({
+    id: item?.id || `bs_${idx + 1}`,
+    numero: idx + 1,
+    componente_numero: item?.componente_numero ? Number(item.componente_numero) : null,
+    componente_nomenclatura: vacio(item?.componente_nomenclatura),
+    bien_servicio: vacio(item?.bien_servicio) || "",
+    tipo: vacio(item?.tipo) ? String(item.tipo).trim().slice(0, 50) : null,
+    descripcion: vacio(item?.descripcion),
+    poblacion_receptora: vacio(item?.poblacion_receptora),
+    evidencia: vacio(item?.evidencia),
+  }))
+}
+
+function parseCoord(v) {
+  if (v === null || v === undefined || String(v).trim() === "") return null
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.round(n * 1000000) / 1000000 : NaN
+}
+
+function extraerDisenoPrograma(body) {
+  const b = body || {}
+  const keys = [
+    "fin", "proposito", "diseno_componentes", "componentes",
+    "poblacion_ref", "poblacion_potencial", "poblacion_objetivo",
+    "poblacion_atendida", "beneficiarios", "area_enfoque", "caracterizacion",
+    "territorial", "poblacional", "temporal", "operativa",
+    "referencia_geografica", "ref_geo_lat", "ref_geo_lng",
+    "diseno_bienes_servicios",
+  ]
+  if (!keys.some((k) => k in b)) return {}
+
+  const out = {}
+  const textoKeys = [
+    "fin", "proposito",
+    "poblacion_ref", "poblacion_potencial", "poblacion_objetivo",
+    "poblacion_atendida", "beneficiarios", "area_enfoque", "caracterizacion",
+    "territorial", "poblacional", "temporal", "operativa", "referencia_geografica",
+  ]
+  for (const k of textoKeys) {
+    if (k in b) out[k] = vacio(b[k])
+  }
+  if ("ref_geo_lat" in b) out.ref_geo_lat = parseCoord(b.ref_geo_lat)
+  if ("ref_geo_lng" in b) out.ref_geo_lng = parseCoord(b.ref_geo_lng)
+  if ("diseno_componentes" in b || "componentes" in b) {
+    const src = "diseno_componentes" in b ? b.diseno_componentes : b.componentes
+    if (Array.isArray(src)) out.componentes = normalizarComponentesDiseno(src)
+  }
+  if ("diseno_bienes_servicios" in b) {
+    if (Array.isArray(b.diseno_bienes_servicios)) {
+      out.bienes_servicios = normalizarBienesDiseno(b.diseno_bienes_servicios)
+    }
+  }
+  return out
+}
+
+function validarDisenoPrograma(disenoInput) {
+  const errores = []
+  if (!disenoInput || Object.keys(disenoInput).length === 0) return errores
+  if ("ref_geo_lat" in disenoInput && disenoInput.ref_geo_lat !== null) {
+    if (Number.isNaN(disenoInput.ref_geo_lat) || disenoInput.ref_geo_lat < -90 || disenoInput.ref_geo_lat > 90) {
+      errores.push("La latitud de referencia geográfica debe estar entre -90 y 90.")
+    }
+  }
+  if ("ref_geo_lng" in disenoInput && disenoInput.ref_geo_lng !== null) {
+    if (Number.isNaN(disenoInput.ref_geo_lng) || disenoInput.ref_geo_lng < -180 || disenoInput.ref_geo_lng > 180) {
+      errores.push("La longitud de referencia geográfica debe estar entre -180 y 180.")
+    }
+  }
+  if (Array.isArray(disenoInput.bienes_servicios)) {
+    disenoInput.bienes_servicios.forEach((bs, i) => {
+      if (bs.tipo && String(bs.tipo).length > 50) {
+        errores.push(`El tipo del bien/servicio #${i + 1} no puede exceder 50 caracteres.`)
+      }
+    })
+  }
+  return errores
+}
+
+async function sincronizarDisenoPrograma(client, programaId, disenoInput, userId) {
+  if (!disenoInput || Object.keys(disenoInput).length === 0) return
+
+  const prevRes = await client.query(
+    `SELECT fin, proposito, componentes,
+            poblacion_ref, poblacion_potencial, poblacion_objetivo, poblacion_atendida,
+            beneficiarios, area_enfoque, caracterizacion,
+            territorial, poblacional, temporal, operativa,
+            referencia_geografica, ref_geo_lat, ref_geo_lng,
+            bienes_servicios
+       FROM pp_diseno_programa
+      WHERE programa_id = $1`,
+    [programaId]
+  )
+  const prev = prevRes.rows[0] || {}
+  const pick = (k, def = null) => (k in disenoInput ? disenoInput[k] : (prev[k] ?? def))
+
+  const fin = pick("fin")
+  const proposito = pick("proposito")
+  const componentes = "componentes" in disenoInput ? disenoInput.componentes : (Array.isArray(prev.componentes) ? prev.componentes : [])
+  const poblacion_ref = pick("poblacion_ref")
+  const poblacion_potencial = pick("poblacion_potencial")
+  const poblacion_objetivo = pick("poblacion_objetivo")
+  const poblacion_atendida = pick("poblacion_atendida")
+  const beneficiarios = pick("beneficiarios")
+  const area_enfoque = pick("area_enfoque")
+  const caracterizacion = pick("caracterizacion")
+  const territorial = pick("territorial")
+  const poblacional = pick("poblacional")
+  const temporal = pick("temporal")
+  const operativa = pick("operativa")
+  const referencia_geografica = pick("referencia_geografica")
+  const ref_geo_lat = pick("ref_geo_lat")
+  const ref_geo_lng = pick("ref_geo_lng")
+  const bienes_servicios =
+    "bienes_servicios" in disenoInput ? disenoInput.bienes_servicios : (Array.isArray(prev.bienes_servicios) ? prev.bienes_servicios : [])
+
+  await client.query(
+    `INSERT INTO pp_diseno_programa (
+       programa_id, fin, proposito, componentes,
+       poblacion_ref, poblacion_potencial, poblacion_objetivo, poblacion_atendida,
+       beneficiarios, area_enfoque, caracterizacion,
+       territorial, poblacional, temporal, operativa,
+       referencia_geografica, ref_geo_lat, ref_geo_lng,
+       bienes_servicios, created_by, updated_by, updated_at
+     ) VALUES (
+       $1, $2, $3, $4::jsonb,
+       $5, $6, $7, $8,
+       $9, $10, $11,
+       $12, $13, $14, $15,
+       $16, $17, $18,
+       $19::jsonb, $20, $20, NOW()
+     )
+     ON CONFLICT (programa_id) DO UPDATE SET
+       fin = EXCLUDED.fin,
+       proposito = EXCLUDED.proposito,
+       componentes = EXCLUDED.componentes,
+       poblacion_ref = EXCLUDED.poblacion_ref,
+       poblacion_potencial = EXCLUDED.poblacion_potencial,
+       poblacion_objetivo = EXCLUDED.poblacion_objetivo,
+       poblacion_atendida = EXCLUDED.poblacion_atendida,
+       beneficiarios = EXCLUDED.beneficiarios,
+       area_enfoque = EXCLUDED.area_enfoque,
+       caracterizacion = EXCLUDED.caracterizacion,
+       territorial = EXCLUDED.territorial,
+       poblacional = EXCLUDED.poblacional,
+       temporal = EXCLUDED.temporal,
+       operativa = EXCLUDED.operativa,
+       referencia_geografica = EXCLUDED.referencia_geografica,
+       ref_geo_lat = EXCLUDED.ref_geo_lat,
+       ref_geo_lng = EXCLUDED.ref_geo_lng,
+       bienes_servicios = EXCLUDED.bienes_servicios,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [
+      programaId, fin, proposito, JSON.stringify(componentes),
+      poblacion_ref, poblacion_potencial, poblacion_objetivo, poblacion_atendida,
+      beneficiarios, area_enfoque, caracterizacion,
+      territorial, poblacional, temporal, operativa,
+      referencia_geografica, ref_geo_lat, ref_geo_lng,
+      JSON.stringify(bienes_servicios), userId || null,
+    ]
+  )
+
+  // Mantener sincronizadas las columnas equivalentes en programas_presupuestarios
+  await client.query(
+    `UPDATE programas_presupuestarios
+        SET poblacion_referencia = $1,
+            poblacion_potencial = $2,
+            poblacion_objetivo = $3,
+            poblacion_atendida_estimada = $4,
+            beneficiarios = $5,
+            area_enfoque = $6,
+            caracterizacion_poblacion = $7,
+            cobertura_territorial = $8,
+            cobertura_poblacional = $9,
+            cobertura_temporal = $10,
+            cobertura_operativa = $11,
+            referencia_geografica = $12,
+            updated_by = $13,
+            updated_at = NOW()
+      WHERE id = $14`,
+    [
+      poblacion_ref, poblacion_potencial, poblacion_objetivo, poblacion_atendida,
+      beneficiarios, area_enfoque, caracterizacion,
+      territorial, poblacional, temporal, operativa, referencia_geografica,
+      userId || null, programaId,
+    ]
+  )
+
+  // Sincronizar bienes y servicios con texto a pp_bienes_servicios para compatibilidad con la ficha
+  if ("bienes_servicios" in disenoInput) {
+    await client.query("DELETE FROM pp_bienes_servicios WHERE programa_id = $1", [programaId])
+    const validos = bienes_servicios.filter((r) => r.bien_servicio && String(r.bien_servicio).trim() !== "")
+    for (let i = 0; i < validos.length; i++) {
+      const r = validos[i]
+      await client.query(
+        `INSERT INTO pp_bienes_servicios (programa_id, numero, bien_servicio, tipo, descripcion, poblacion_receptora, evidencia)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [programaId, i + 1, r.bien_servicio, r.tipo, r.descripcion, r.poblacion_receptora, r.evidencia]
+      )
+    }
+  }
+}
+
+const CAPITULOS_VALIDOS = ["1000", "2000", "3000", "4000", "5000", "6000", "7000", "8000", "9000"]
+
+function extraerIntegracionPre(body) {
+  const b = body || {}
+  const keys = [
+    "capitulos_gasto", "capitulos_gasto_pre", "presupuesto_total",
+    "fuente_financiamiento", "tipo_gasto",
+    "calendarizacion_pre", "calendarizacion",
+    "necesidades_cortoplazo", "necesidades_largoplazo",
+  ]
+  if (!keys.some((k) => k in b)) return {}
+
+  const out = {}
+  if ("capitulos_gasto_pre" in b || "capitulos_gasto" in b) {
+    const raw = "capitulos_gasto_pre" in b ? b.capitulos_gasto_pre : b.capitulos_gasto
+    const str = Array.isArray(raw) ? vacio(raw[0]) : vacio(raw)
+    out.capitulos_gasto = str ? String(str).trim() : null
+  }
+  if ("presupuesto_total" in b) {
+    const n = num(b.presupuesto_total)
+    out.presupuesto_total = n == null ? 0 : n
+  }
+  if ("fuente_financiamiento" in b) out.fuente_financiamiento = vacio(b.fuente_financiamiento)
+  if ("tipo_gasto" in b) out.tipo_gasto = vacio(b.tipo_gasto)
+  if ("calendarizacion_pre" in b) {
+    out.calendarizacion = b.calendarizacion_pre && typeof b.calendarizacion_pre === "object" && !Array.isArray(b.calendarizacion_pre)
+      ? b.calendarizacion_pre
+      : {}
+  } else if ("calendarizacion" in b && b.calendarizacion && typeof b.calendarizacion === "object" && !Array.isArray(b.calendarizacion)) {
+    out.calendarizacion = b.calendarizacion
+  }
+  if ("necesidades_cortoplazo" in b) out.necesidades_cortoplazo = vacio(b.necesidades_cortoplazo)
+  if ("necesidades_largoplazo" in b) out.necesidades_largoplazo = vacio(b.necesidades_largoplazo)
+  return out
+}
+
+function validarIntegracionPre(intInput) {
+  const errores = []
+  if (!intInput || Object.keys(intInput).length === 0) return errores
+  if (intInput.capitulos_gasto && !CAPITULOS_VALIDOS.includes(intInput.capitulos_gasto)) {
+    errores.push("El capítulo de gasto debe estar entre 1000 y 9000.")
+  }
+  if ("presupuesto_total" in intInput && intInput.presupuesto_total !== null) {
+    if (Number.isNaN(intInput.presupuesto_total) || intInput.presupuesto_total < 0) {
+      errores.push("El presupuesto total debe ser un monto válido mayor o igual a cero.")
+    }
+  }
+  return errores
+}
+
+async function sincronizarIntegracionPre(client, programaId, intInput, userId) {
+  if (!intInput || Object.keys(intInput).length === 0) return
+
+  const prevRes = await client.query(
+    `SELECT capitulos_gasto, presupuesto_total, fuente_financiamiento, tipo_gasto,
+            calendarizacion, necesidades_cortoplazo, necesidades_largoplazo
+       FROM pp_integracion_pre
+      WHERE programa_id = $1`,
+    [programaId]
+  )
+  const prev = prevRes.rows[0] || {}
+  const pick = (k, def = null) => (k in intInput ? intInput[k] : (prev[k] ?? def))
+
+  const capitulos_gasto = pick("capitulos_gasto")
+  const presupuesto_total = Math.round((Number(pick("presupuesto_total", 0)) || 0) * 100) / 100
+  const fuente_financiamiento = pick("fuente_financiamiento")
+  const tipo_gasto = pick("tipo_gasto")
+  const calendarizacion = "calendarizacion" in intInput
+    ? intInput.calendarizacion
+    : (prev.calendarizacion && typeof prev.calendarizacion === "object" ? prev.calendarizacion : {})
+  const necesidades_cortoplazo = pick("necesidades_cortoplazo")
+  const necesidades_largoplazo = pick("necesidades_largoplazo")
+
+  await client.query(
+    `INSERT INTO pp_integracion_pre (
+       programa_id, capitulos_gasto, presupuesto_total, fuente_financiamiento, tipo_gasto,
+       calendarizacion, necesidades_cortoplazo, necesidades_largoplazo,
+       created_by, updated_by, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $9, NOW())
+     ON CONFLICT (programa_id) DO UPDATE SET
+       capitulos_gasto = EXCLUDED.capitulos_gasto,
+       presupuesto_total = EXCLUDED.presupuesto_total,
+       fuente_financiamiento = EXCLUDED.fuente_financiamiento,
+       tipo_gasto = EXCLUDED.tipo_gasto,
+       calendarizacion = EXCLUDED.calendarizacion,
+       necesidades_cortoplazo = EXCLUDED.necesidades_cortoplazo,
+       necesidades_largoplazo = EXCLUDED.necesidades_largoplazo,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [
+      programaId, capitulos_gasto, presupuesto_total, fuente_financiamiento, tipo_gasto,
+      JSON.stringify(calendarizacion || {}), necesidades_cortoplazo, necesidades_largoplazo,
+      userId || null,
+    ]
+  )
+
+  // Mantener sincronizadas las columnas equivalentes en programas_presupuestarios
+  const capArr = capitulos_gasto ? [capitulos_gasto] : []
+  const fuentesArr = fuente_financiamiento ? [fuente_financiamiento] : []
+  const calResumen = calendarizacion?.totales_mensuales
+    ? `Cap. ${capitulos_gasto || "-"} · Total calendarizado: $${Number(calendarizacion.totales_mensuales.total || 0).toLocaleString("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+    : null
+
+  await client.query(
+    `UPDATE programas_presupuestarios
+        SET presupuesto_total = $1,
+            capitulos_gasto = $2,
+            fuentes_financiamiento = $3,
+            tipo_gasto = $4,
+            calendarizacion = COALESCE($5, calendarizacion),
+            necesidades_gasto_corto_plazo = $6,
+            necesidades_gasto_mediano_plazo = $7,
+            updated_by = $8,
+            updated_at = NOW()
+      WHERE id = $9`,
+    [
+      presupuesto_total, capArr, fuentesArr, tipo_gasto, calResumen,
+      necesidades_cortoplazo, necesidades_largoplazo, userId || null, programaId,
+    ]
+  )
+}
+
 async function contextoUsuario(req) {
   const id = req.user?.id || req.user?.userId || req.user?.sub
   if (!id) return null
@@ -683,7 +1100,6 @@ function validar(campos, h) {
   for (const b of h.bienes_servicios || []) if (b.tipo && !["Bien", "Servicio"].includes(b.tipo)) e.push(`Tipo inválido en "${b.bien_servicio}". Usa Bien o Servicio.`)
 
   if (h.alternativas) {
-    if (h.alternativas.filter((a) => a.seleccionada).length > 1) e.push("Solo una alternativa puede estar seleccionada.")
     for (const a of h.alternativas) for (const k of ["tecnica", "financiera", "operativa", "juridica", "social"]) {
       if (a[k] != null && ![1, 2, 3].includes(a[k])) e.push(`La calificación ${k} de "${a.alternativa}" debe ser 1 (Baja), 2 (Media) o 3 (Alta).`)
     }
@@ -896,6 +1312,31 @@ async function cargarFicha(id) {
             COALESCE(ao.objetivo_central, pp.objetivo_central) AS objetivo_central,
             COALESCE(ao.fines, '[]'::jsonb) AS arbol_fines,
             COALESCE(ao.medios, '[]'::jsonb) AS arbol_medios,
+            dp.fin AS fin,
+            dp.proposito AS proposito,
+            COALESCE(dp.componentes, '[]'::jsonb) AS diseno_componentes,
+            COALESCE(dp.poblacion_ref, pp.poblacion_referencia) AS poblacion_ref,
+            COALESCE(dp.poblacion_potencial, pp.poblacion_potencial) AS poblacion_potencial,
+            COALESCE(dp.poblacion_objetivo, pp.poblacion_objetivo) AS poblacion_objetivo,
+            COALESCE(dp.poblacion_atendida, pp.poblacion_atendida_estimada) AS poblacion_atendida,
+            COALESCE(dp.beneficiarios, pp.beneficiarios) AS beneficiarios,
+            COALESCE(dp.area_enfoque, pp.area_enfoque) AS area_enfoque,
+            COALESCE(dp.caracterizacion, pp.caracterizacion_poblacion) AS caracterizacion,
+            COALESCE(dp.territorial, pp.cobertura_territorial) AS territorial,
+            COALESCE(dp.poblacional, pp.cobertura_poblacional) AS poblacional,
+            COALESCE(dp.temporal, pp.cobertura_temporal) AS temporal,
+            COALESCE(dp.operativa, pp.cobertura_operativa) AS operativa,
+            COALESCE(dp.referencia_geografica, pp.referencia_geografica) AS referencia_geografica,
+            dp.ref_geo_lat AS ref_geo_lat,
+            dp.ref_geo_lng AS ref_geo_lng,
+            COALESCE(dp.bienes_servicios, '[]'::jsonb) AS diseno_bienes_servicios,
+            ip.capitulos_gasto AS capitulos_gasto_pre,
+            COALESCE(ip.presupuesto_total, pp.presupuesto_total, 0) AS presupuesto_total,
+            COALESCE(ip.fuente_financiamiento, array_to_string(pp.fuentes_financiamiento, ', ')) AS fuente_financiamiento,
+            COALESCE(ip.tipo_gasto, pp.tipo_gasto) AS tipo_gasto,
+            COALESCE(ip.calendarizacion, '{}'::jsonb) AS calendarizacion_pre,
+            COALESCE(ip.necesidades_cortoplazo, pp.necesidades_gasto_corto_plazo) AS necesidades_cortoplazo,
+            COALESCE(ip.necesidades_largoplazo, pp.necesidades_gasto_mediano_plazo) AS necesidades_largoplazo,
             d.name AS dependencia
        FROM programas_presupuestarios pp
        LEFT JOIN pp_identificacion_general ig ON ig.programa_id = pp.id
@@ -903,15 +1344,18 @@ async function cargarFicha(id) {
        LEFT JOIN pp_problema_publico pr ON pr.programa_id = pp.id
        LEFT JOIN pp_arbolproblemas ap ON ap.programa_id = pp.id
        LEFT JOIN pp_arbolobjetivos ao ON ao.programa_id = pp.id
+       LEFT JOIN pp_diseno_programa dp ON dp.programa_id = pp.id
+       LEFT JOIN pp_integracion_pre ip ON ip.programa_id = pp.id
        JOIN dependencies d ON d.id = pp.dependency_id
       WHERE pp.id = $1`, [id])
   if (!rows[0]) return null
   const q = (sql) => pool.query(sql, [id]).then((r) => r.rows)
-  const [der, obj, bys, alt, ind, mir, met, acc, val, resp, prelim] = await Promise.all([
+  const [der, obj, bys, alt, selAlt, ind, mir, met, acc, val, resp, prelim] = await Promise.all([
     q("SELECT programa, objetivo_vinculado, contribucion FROM pp_programas_derivados WHERE programa_id=$1 ORDER BY orden"),
     q("SELECT numero, objetivo FROM pp_objetivos_especificos WHERE programa_id=$1 ORDER BY numero"),
     q("SELECT numero, bien_servicio, tipo, descripcion, poblacion_receptora, unidad_medida, evidencia FROM pp_bienes_servicios WHERE programa_id=$1 ORDER BY numero"),
     q("SELECT alternativa, tecnica, financiera, operativa, juridica, social, seleccionada FROM pp_alternativas WHERE programa_id=$1 ORDER BY orden"),
+    q("SELECT id, orden, alternativa, tecnica, financiera, operativa, juridica, social, seleccionada, alternativa_selec, justificacion_tecnica FROM pp_seleccion_alternativas WHERE programa_id=$1 ORDER BY orden"),
     q("SELECT * FROM pp_indicadores_registro WHERE programa_id=$1 ORDER BY numero"),
     q("SELECT nivel, clave, resumen_narrativo, indicador_numeros, medios_verificacion, supuestos FROM pp_mir_filas WHERE programa_id=$1 ORDER BY orden"),
     q("SELECT indicador_numero, periodo, meta, resultado, cumplimiento, estatus, observaciones FROM pp_metas_resultados WHERE programa_id=$1 ORDER BY orden"),
@@ -922,6 +1366,22 @@ async function cargarFicha(id) {
     q("SELECT nombre_indicador, dimension, frecuencia, meta_anual, medio_verificacion FROM pp_indicadores_preliminares WHERE programa_id=$1 ORDER BY orden"),
   ])
   const vinculacion = rows[0].planning_template_id ? await vinculacionDeLinea(rows[0].planning_template_id) : null
+  const selAltFilas = selAlt
+    .filter((r) => r.alternativa !== null || r.tecnica !== null || r.financiera !== null || r.operativa !== null || r.juridica !== null || r.social !== null || r.seleccionada)
+    .map(({ id: rid, orden: rord, alternativa, tecnica, financiera, operativa, juridica, social, seleccionada }) => ({
+      id: rid, orden: rord, alternativa, tecnica, financiera, operativa, juridica, social, seleccionada
+    }))
+  const alternativaSelec =
+    selAlt.find((r) => r.seleccionada && r.alternativa_selec)?.alternativa_selec ??
+    selAlt.find((r) => r.alternativa_selec)?.alternativa_selec ??
+    rows[0].alternativa_seleccionada ??
+    null
+  const justificacionTecnica =
+    selAlt.find((r) => r.seleccionada && r.justificacion_tecnica)?.justificacion_tecnica ??
+    selAlt.find((r) => r.justificacion_tecnica)?.justificacion_tecnica ??
+    rows[0].justificacion_tecnica ??
+    null
+  const alternativasFinal = selAltFilas.length > 0 ? selAltFilas : alt
 
   const estructura = mir.filter((r) => r.nivel === "componente").map((c) => ({
     componente: c.clave, descripcion: c.resumen_narrativo,
@@ -932,9 +1392,13 @@ async function cargarFicha(id) {
   return {
     ...rows[0],
     instrumento_diseno: rows[0].instrumento_diseno ?? null,
+    alternativa_selec: alternativaSelec,
+    justificacion_tecnica: justificacionTecnica,
     vinculacion,
     programas_derivados: der, objetivos_especificos: obj, bienes_servicios: bys,
-    alternativas: alt, indicadores_registro: ind, mir, estructura_analitica: estructura,
+    alternativas: alternativasFinal,
+    seleccion_alternativas: alternativasFinal,
+    indicadores_registro: ind, mir, estructura_analitica: estructura,
     metas_resultados: met, acciones_mejora: acc,
     indicadores_preliminares: prelim,
     validacion: { ...(val[0] || { resultado_validacion: null, observaciones_generales: null }),
@@ -959,7 +1423,6 @@ exports.obtenerFicha = async (req, res) => {
 
 
 exports.guardarFicha = async (req, res) => {
-  await asegurarColumnas()
   const client = await pool.connect()
   try {
     const u = await contextoUsuario(req)
@@ -991,7 +1454,15 @@ exports.guardarFicha = async (req, res) => {
     }
     if (esDep) { delete campos.ejercicio_fiscal }
 
-    const errores = validar(campos, hijos)
+    const selAltInput = extraerSeleccionAlternativas(body)
+    const disenoInput = extraerDisenoPrograma(body)
+    const intPreInput = extraerIntegracionPre(body)
+    const errores = [
+      ...validar(campos, hijos),
+      ...validarSeleccionAlternativas(selAltInput),
+      ...validarDisenoPrograma(disenoInput),
+      ...validarIntegracionPre(intPreInput),
+    ]
     if (hijos.mir || hijos.metas_resultados) {
       const cantidad = hijos.indicadores_registro
         ? hijos.indicadores_registro.length
@@ -1014,6 +1485,9 @@ exports.guardarFicha = async (req, res) => {
     await sincronizarArbolProblemas(client, req.params.id, extraerArbolProblemas(body), u.id)
     await sincronizarArbolObjetivos(client, req.params.id, extraerArbolObjetivos(body), u.id)
     await guardarHijos(client, req.params.id, hijos)
+    await sincronizarSeleccionAlternativas(client, req.params.id, selAltInput, u.id)
+    await sincronizarDisenoPrograma(client, req.params.id, disenoInput, u.id)
+    await sincronizarIntegracionPre(client, req.params.id, intPreInput, u.id)
     await client.query("COMMIT")
 
     res.json(await cargarFicha(req.params.id))
@@ -1118,7 +1592,7 @@ exports.guardarValidacion = async (req, res) => {
 // =====================================================================
 
 const CAMPOS_TEXTO_CRUD = [
-  "nombre", "clave_programatica", "modalidad_programatica", "instrumento_diseno", "isd", "unidad_responsable", "area_ejecutora",
+  "nombre", "clave_programatica", "modalidad_programatica", "instrumento_diseno", "isd", "tipo_formato", "unidad_responsable", "area_ejecutora",
   "responsable_integracion", "cargo", "correo_institucional", "telefono_institucional",
   "problematica_publica", "diagnostico_general", "justificacion_intervencion",
   "poblacion_area_afectada", "ubicacion_territorial", "magnitud_unidad_medida",
@@ -1187,6 +1661,9 @@ function validarCrud(campos, hijos, esCreacion) {
     if (!Number.isInteger(a) || a < 2024 || a > 2100) errores.push("Ejercicio fiscal inválido.")
   }
   if (campos.estatus && !ESTATUS.includes(campos.estatus)) errores.push("Estatus inválido.")
+  if (campos.tipo_formato && !["DA", "DS", "FT"].includes(campos.tipo_formato)) {
+    errores.push("Tipo de instrumento de diseño inválido. Usa: DA, DS o FT.")
+  }
   if (campos.correo_institucional && !/^\S+@\S+\.\S+$/.test(campos.correo_institucional)) {
     errores.push("El correo institucional no tiene formato válido.")
   }
@@ -1342,6 +1819,31 @@ async function cargarCompleto(programaId) {
             COALESCE(ao.objetivo_central, pp.objetivo_central) AS objetivo_central,
             COALESCE(ao.fines, '[]'::jsonb) AS arbol_fines,
             COALESCE(ao.medios, '[]'::jsonb) AS arbol_medios,
+            dp.fin AS fin,
+            dp.proposito AS proposito,
+            COALESCE(dp.componentes, '[]'::jsonb) AS diseno_componentes,
+            COALESCE(dp.poblacion_ref, pp.poblacion_referencia) AS poblacion_ref,
+            COALESCE(dp.poblacion_potencial, pp.poblacion_potencial) AS poblacion_potencial,
+            COALESCE(dp.poblacion_objetivo, pp.poblacion_objetivo) AS poblacion_objetivo,
+            COALESCE(dp.poblacion_atendida, pp.poblacion_atendida_estimada) AS poblacion_atendida,
+            COALESCE(dp.beneficiarios, pp.beneficiarios) AS beneficiarios,
+            COALESCE(dp.area_enfoque, pp.area_enfoque) AS area_enfoque,
+            COALESCE(dp.caracterizacion, pp.caracterizacion_poblacion) AS caracterizacion,
+            COALESCE(dp.territorial, pp.cobertura_territorial) AS territorial,
+            COALESCE(dp.poblacional, pp.cobertura_poblacional) AS poblacional,
+            COALESCE(dp.temporal, pp.cobertura_temporal) AS temporal,
+            COALESCE(dp.operativa, pp.cobertura_operativa) AS operativa,
+            COALESCE(dp.referencia_geografica, pp.referencia_geografica) AS referencia_geografica,
+            dp.ref_geo_lat AS ref_geo_lat,
+            dp.ref_geo_lng AS ref_geo_lng,
+            COALESCE(dp.bienes_servicios, '[]'::jsonb) AS diseno_bienes_servicios,
+            ip.capitulos_gasto AS capitulos_gasto_pre,
+            COALESCE(ip.presupuesto_total, pp.presupuesto_total, 0) AS presupuesto_total,
+            COALESCE(ip.fuente_financiamiento, array_to_string(pp.fuentes_financiamiento, ', ')) AS fuente_financiamiento,
+            COALESCE(ip.tipo_gasto, pp.tipo_gasto) AS tipo_gasto,
+            COALESCE(ip.calendarizacion, '{}'::jsonb) AS calendarizacion_pre,
+            COALESCE(ip.necesidades_cortoplazo, pp.necesidades_gasto_corto_plazo) AS necesidades_cortoplazo,
+            COALESCE(ip.necesidades_largoplazo, pp.necesidades_gasto_mediano_plazo) AS necesidades_largoplazo,
             d.name AS dependencia
        FROM programas_presupuestarios pp
        LEFT JOIN pp_identificacion_general ig ON ig.programa_id = pp.id
@@ -1349,12 +1851,14 @@ async function cargarCompleto(programaId) {
        LEFT JOIN pp_problema_publico pr ON pr.programa_id = pp.id
        LEFT JOIN pp_arbolproblemas ap ON ap.programa_id = pp.id
        LEFT JOIN pp_arbolobjetivos ao ON ao.programa_id = pp.id
+       LEFT JOIN pp_diseno_programa dp ON dp.programa_id = pp.id
+       LEFT JOIN pp_integracion_pre ip ON ip.programa_id = pp.id
        JOIN dependencies d ON d.id = pp.dependency_id
       WHERE pp.id = $1`,
     [programaId]
   )
   if (!rows[0]) return null
-  const [der, obj, bys, ind] = await Promise.all([
+  const [der, obj, bys, ind, selAltRes, altLegacyRes] = await Promise.all([
     pool.query("SELECT programa, objetivo_vinculado FROM pp_programas_derivados WHERE programa_id=$1 ORDER BY orden", [programaId]),
     pool.query("SELECT numero, objetivo FROM pp_objetivos_especificos WHERE programa_id=$1 ORDER BY numero", [programaId]),
     pool.query("SELECT numero, bien_servicio, unidad_medida FROM pp_bienes_servicios WHERE programa_id=$1 ORDER BY numero", [programaId]),
@@ -1363,9 +1867,59 @@ async function cargarCompleto(programaId) {
          FROM pp_indicadores_preliminares WHERE programa_id=$1 ORDER BY orden`,
       [programaId]
     ),
+    pool.query(
+      `SELECT id, orden, alternativa, tecnica, financiera, operativa, juridica, social,
+              seleccionada, alternativa_selec, justificacion_tecnica
+         FROM pp_seleccion_alternativas WHERE programa_id=$1 ORDER BY orden`,
+      [programaId]
+    ),
+    pool.query(
+      `SELECT id, orden, alternativa, tecnica, financiera, operativa, juridica, social, seleccionada
+         FROM pp_alternativas WHERE programa_id=$1 ORDER BY orden`,
+      [programaId]
+    ),
   ])
+
+  const selAltRows = selAltRes.rows || []
+  const selAltLimpias = selAltRows
+    .filter(
+      (r) =>
+        r.alternativa !== null ||
+        r.tecnica !== null ||
+        r.financiera !== null ||
+        r.operativa !== null ||
+        r.juridica !== null ||
+        r.social !== null ||
+        r.seleccionada
+    )
+    .map(({ id, orden, alternativa, tecnica, financiera, operativa, juridica, social, seleccionada }) => ({
+      id,
+      orden,
+      alternativa,
+      tecnica,
+      financiera,
+      operativa,
+      juridica,
+      social,
+      seleccionada,
+    }))
+  const seleccionAlternativas = selAltLimpias.length > 0 ? selAltLimpias : (altLegacyRes.rows || [])
+  const alternativaSelec =
+    selAltRows.find((r) => r.seleccionada && r.alternativa_selec)?.alternativa_selec ??
+    selAltRows.find((r) => r.alternativa_selec)?.alternativa_selec ??
+    rows[0].alternativa_seleccionada ??
+    null
+  const justificacionTecnica =
+    selAltRows.find((r) => r.seleccionada && r.justificacion_tecnica)?.justificacion_tecnica ??
+    selAltRows.find((r) => r.justificacion_tecnica)?.justificacion_tecnica ??
+    rows[0].justificacion_tecnica ??
+    null
+
   return {
     ...rows[0],
+    alternativa_selec: alternativaSelec,
+    justificacion_tecnica: justificacionTecnica,
+    seleccion_alternativas: seleccionAlternativas,
     programas_derivados: der.rows,
     objetivos_especificos: obj.rows,
     bienes_servicios: bys.rows,
@@ -1441,9 +1995,264 @@ exports.catalogos = async (req, res) => {
   }
 }
 
+exports.presupuestoCipPorCapitulo = async (req, res) => {
+  try {
+    const u = await contextoUsuario(req)
+    if (!u) return res.status(401).json({ error: "Usuario no válido." })
+
+    const depId = req.params.dependency_id
+    if (!depId) return res.status(400).json({ error: "Indica dependency_id." })
+    if (!veTodo(u) && !esMisma(u, depId)) {
+      return res.status(403).json({ error: "Solo puedes consultar el presupuesto CIP de tu dependencia." })
+    }
+
+    const anio = Number(req.query.anio) || new Date().getFullYear()
+    const capitulo = req.query.capitulo ? String(req.query.capitulo).trim() : ""
+    if (capitulo && !CAPITULOS_VALIDOS.includes(capitulo)) {
+      return res.status(400).json({ error: "Capítulo inválido. Usa 1000 a 9000." })
+    }
+
+    const cipIdsRaw = req.query.cip_ids
+      ? String(req.query.cip_ids).split(",").map((s) => s.trim()).filter(Boolean)
+      : []
+
+    const paramsBase = [depId, anio]
+    let filtroCips = ""
+    if (cipIdsRaw.length > 0) {
+      paramsBase.push(cipIdsRaw)
+      filtroCips = `AND cp.id = ANY($${paramsBase.length}::uuid[])`
+    }
+
+    // 1. Resumen por cada capítulo (1000..9000) para el dropdown
+    const [catCapsRes, resumenCapsRes] = await Promise.all([
+      pool.query(
+        `SELECT clave, descripcion, capitulo
+           FROM cat_partidas
+          WHERE clave IN ('1000','2000','3000','4000','5000','6000','7000','8000','9000')
+          ORDER BY clave`
+      ),
+      pool.query(
+        `WITH deps_relacionadas AS (
+           SELECT $1::uuid AS id
+           UNION
+           SELECT dependency_id FROM dep_agrupaciones WHERE grupo_id = $1::uuid
+           UNION
+           SELECT grupo_id FROM dep_agrupaciones WHERE dependency_id = $1::uuid
+         )
+         SELECT (LEFT(BTRIM(d.partida_clave), 1) || '000') AS capitulo_clave,
+                COUNT(DISTINCT cp.id)::int AS proyectos_count,
+                COUNT(d.id)::int AS partidas_count,
+                ROUND(COALESCE(SUM(COALESCE(d.importe_con_iva, 0)), 0), 2)::float8 AS presupuesto_total
+           FROM cip_proyectos cp
+           JOIN cip_desglose_presupuesto d ON d.proyecto_id = cp.id
+          WHERE cp.dependency_id IN (SELECT id FROM deps_relacionadas)
+            AND cp.anio = $2
+            AND d.partida_clave IS NOT NULL
+            AND LEFT(BTRIM(d.partida_clave), 1) BETWEEN '1' AND '9'
+            ${filtroCips}
+          GROUP BY LEFT(BTRIM(d.partida_clave), 1)`,
+        paramsBase
+      ),
+    ])
+
+    const resumenMap = new Map(resumenCapsRes.rows.map((r) => [r.capitulo_clave, r]))
+    const nombresFallback = {
+      "1000": "SERVICIOS PERSONALES",
+      "2000": "MATERIALES Y SUMINISTROS",
+      "3000": "SERVICIOS GENERALES",
+      "4000": "TRANSFERENCIAS, ASIGNACIONES, SUBSIDIOS Y OTRAS AYUDAS",
+      "5000": "BIENES MUEBLES, INMUEBLES E INTANGIBLES",
+      "6000": "INVERSIÓN PÚBLICA",
+      "7000": "INVERSIONES FINANCIERAS Y OTRAS PROVISIONES",
+      "8000": "PARTICIPACIONES Y APORTACIONES",
+      "9000": "DEUDA PÚBLICA",
+    }
+    const catMap = new Map(catCapsRes.rows.map((r) => [r.clave, r.descripcion]))
+    const capitulos = CAPITULOS_VALIDOS.map((clave) => {
+      const stat = resumenMap.get(clave)
+      return {
+        clave,
+        descripcion: catMap.get(clave) || nombresFallback[clave] || `CAPÍTULO ${clave}`,
+        proyectos_count: stat?.proyectos_count || 0,
+        partidas_count: stat?.partidas_count || 0,
+        presupuesto_total: stat?.presupuesto_total || 0,
+      }
+    })
+
+    if (!capitulo) {
+      return res.json({
+        anio,
+        capitulo: null,
+        alcance: cipIdsRaw.length > 0 ? "componentes_seleccionados" : "todas_dependencia",
+        capitulos,
+        presupuesto_total: 0,
+        totales_mensuales: null,
+        por_partida: [],
+        por_proyecto: [],
+        fuentes_sugeridas: [],
+      })
+    }
+
+    const digito = capitulo[0]
+    const paramsDet = [...paramsBase, digito]
+    const idxDigito = paramsDet.length
+
+    const detRes = await pool.query(
+      `WITH deps_relacionadas AS (
+         SELECT $1::uuid AS id
+         UNION
+         SELECT dependency_id FROM dep_agrupaciones WHERE grupo_id = $1::uuid
+         UNION
+         SELECT grupo_id FROM dep_agrupaciones WHERE dependency_id = $1::uuid
+       )
+       SELECT cp.id AS proyecto_id,
+              cp.folio,
+              BTRIM(cp.nombre_proyecto) AS nombre_proyecto,
+              cp.fuente_financiamiento_1,
+              cp.fuente_financiamiento_2,
+              cp.otra_fuente,
+              BTRIM(d.partida_clave) AS partida_clave,
+              COALESCE(NULLIF(BTRIM(d.descripcion), ''), NULLIF(BTRIM(d.partida_desc), ''), 'Sin descripción') AS descripcion,
+              ROUND(COALESCE(d.importe_con_iva, 0), 2)::float8 AS presupuestado,
+              ROUND(COALESCE(c.enero, 0), 2)::float8 AS enero,
+              ROUND(COALESCE(c.febrero, 0), 2)::float8 AS febrero,
+              ROUND(COALESCE(c.marzo, 0), 2)::float8 AS marzo,
+              ROUND(COALESCE(c.abril, 0), 2)::float8 AS abril,
+              ROUND(COALESCE(c.mayo, 0), 2)::float8 AS mayo,
+              ROUND(COALESCE(c.junio, 0), 2)::float8 AS junio,
+              ROUND(COALESCE(c.julio, 0), 2)::float8 AS julio,
+              ROUND(COALESCE(c.agosto, 0), 2)::float8 AS agosto,
+              ROUND(COALESCE(c.septiembre, 0), 2)::float8 AS septiembre,
+              ROUND(COALESCE(c.octubre, 0), 2)::float8 AS octubre,
+              ROUND(COALESCE(c.noviembre, 0), 2)::float8 AS noviembre,
+              ROUND(COALESCE(c.diciembre, 0), 2)::float8 AS diciembre,
+              ROUND(COALESCE(c.total, 0), 2)::float8 AS total_calendarizado
+         FROM cip_proyectos cp
+         JOIN cip_desglose_presupuesto d ON d.proyecto_id = cp.id
+         LEFT JOIN cip_calendario c ON c.desglose_id = d.id
+        WHERE cp.dependency_id IN (SELECT id FROM deps_relacionadas)
+          AND cp.anio = $2
+          AND d.partida_clave IS NOT NULL
+          AND LEFT(BTRIM(d.partida_clave), 1) = $${idxDigito}
+          ${filtroCips}
+        ORDER BY BTRIM(d.partida_clave) ASC, cp.folio ASC, cp.nombre_proyecto ASC`,
+      paramsDet
+    )
+
+    const MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+    const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100
+
+    let presupuestoTotal = 0
+    const totalesMensuales = { enero: 0, febrero: 0, marzo: 0, abril: 0, mayo: 0, junio: 0, julio: 0, agosto: 0, septiembre: 0, octubre: 0, noviembre: 0, diciembre: 0, total: 0 }
+    const partidasMap = new Map()
+    const fuentesSet = new Set()
+    const porProyecto = []
+
+    for (const r of detRes.rows) {
+      presupuestoTotal = round2(presupuestoTotal + r.presupuestado)
+      const totalFila = round2(MESES.reduce((acc, m) => acc + Number(r[m] || 0), 0))
+      for (const m of MESES) {
+        totalesMensuales[m] = round2(totalesMensuales[m] + Number(r[m] || 0))
+      }
+      totalesMensuales.total = round2(totalesMensuales.total + totalFila)
+
+      if (r.fuente_financiamiento_1 && String(r.fuente_financiamiento_1).trim()) fuentesSet.add(String(r.fuente_financiamiento_1).trim())
+      if (r.fuente_financiamiento_2 && String(r.fuente_financiamiento_2).trim()) fuentesSet.add(String(r.fuente_financiamiento_2).trim())
+      if (r.otra_fuente && String(r.otra_fuente).trim()) fuentesSet.add(String(r.otra_fuente).trim())
+
+      porProyecto.push({
+        proyecto_id: r.proyecto_id,
+        folio: r.folio || null,
+        nombre_proyecto: r.nombre_proyecto,
+        partida_clave: r.partida_clave,
+        descripcion: r.descripcion,
+        presupuestado: r.presupuestado,
+        enero: r.enero, febrero: r.febrero, marzo: r.marzo, abril: r.abril,
+        mayo: r.mayo, junio: r.junio, julio: r.julio, agosto: r.agosto,
+        septiembre: r.septiembre, octubre: r.octubre, noviembre: r.noviembre, diciembre: r.diciembre,
+        total: totalFila,
+      })
+
+      if (!partidasMap.has(r.partida_clave)) {
+        partidasMap.set(r.partida_clave, {
+          partida_clave: r.partida_clave,
+          descripcion: r.descripcion,
+          proyectos_ids: new Set(),
+          presupuestado: 0,
+          enero: 0, febrero: 0, marzo: 0, abril: 0, mayo: 0, junio: 0,
+          julio: 0, agosto: 0, septiembre: 0, octubre: 0, noviembre: 0, diciembre: 0,
+          total: 0,
+        })
+      }
+      const pEntry = partidasMap.get(r.partida_clave)
+      pEntry.proyectos_ids.add(r.proyecto_id)
+      pEntry.presupuestado = round2(pEntry.presupuestado + r.presupuestado)
+      for (const m of MESES) pEntry[m] = round2(pEntry[m] + Number(r[m] || 0))
+      pEntry.total = round2(pEntry.total + totalFila)
+    }
+
+    const porPartida = Array.from(partidasMap.values()).map(({ proyectos_ids, ...rest }) => ({
+      ...rest,
+      proyectos_count: proyectos_ids.size,
+    }))
+
+    res.json({
+      anio,
+      capitulo,
+      alcance: cipIdsRaw.length > 0 ? "componentes_seleccionados" : "todas_dependencia",
+      capitulos,
+      presupuesto_total: presupuestoTotal,
+      totales_mensuales: totalesMensuales,
+      por_partida: porPartida,
+      por_proyecto: porProyecto,
+      fuentes_sugeridas: Array.from(fuentesSet),
+    })
+  } catch (e) {
+    if (e.code === "22P02") return res.status(400).json({ error: "Identificador inválido." })
+    console.error("[PP] presupuestoCipPorCapitulo:", e)
+    res.status(500).json({ error: "No se pudo calcular la integración presupuestaria desde CIP." })
+  }
+}
+
+exports.cipsPorDependencia = async (req, res) => {
+  try {
+    const u = await contextoUsuario(req)
+    if (!u) return res.status(401).json({ error: "Usuario no válido." })
+
+    const depId = req.params.dependency_id
+    if (!depId) return res.status(400).json({ error: "Indica dependency_id." })
+    if (!veTodo(u) && !esMisma(u, depId)) {
+      return res.status(403).json({ error: "Solo puedes consultar los proyectos CIP de tu dependencia." })
+    }
+
+    const { rows } = await pool.query(
+      `WITH deps_relacionadas AS (
+         SELECT $1::uuid AS id
+         UNION
+         SELECT dependency_id FROM dep_agrupaciones WHERE grupo_id = $1::uuid
+         UNION
+         SELECT grupo_id FROM dep_agrupaciones WHERE dependency_id = $1::uuid
+       )
+       SELECT id, folio, anio, BTRIM(nombre_proyecto) AS nombre_proyecto,
+              unidad_responsable, estado
+         FROM cip_proyectos
+        WHERE dependency_id IN (SELECT id FROM deps_relacionadas)
+          AND nombre_proyecto IS NOT NULL
+          AND BTRIM(nombre_proyecto) <> ''
+        ORDER BY anio DESC NULLS LAST, created_at DESC, nombre_proyecto ASC`,
+      [depId]
+    )
+
+    res.json({ cips: rows })
+  } catch (e) {
+    if (e.code === "22P02") return res.status(400).json({ error: "Identificador inválido." })
+    console.error("[PP] cipsPorDependencia:", e)
+    res.status(500).json({ error: "No se pudieron obtener los proyectos CIP de la dependencia." })
+  }
+}
+
 exports.unidadesResponsables = async (req, res) => {
   try {
-    await asegurarColumnas()
     const u = await contextoUsuario(req)
     if (!u) return res.status(401).json({ error: "Usuario no válido." })
 
@@ -1497,7 +2306,6 @@ exports.unidadesResponsables = async (req, res) => {
 
 exports.catalogosVinculacion = async (req, res) => {
   try {
-    await asegurarColumnas()
     const u = await contextoUsuario(req)
     if (!u) return res.status(401).json({ error: "Usuario no válido." })
 
@@ -1547,14 +2355,10 @@ exports.catalogosVinculacion = async (req, res) => {
       ),
       pool.query(`SELECT id, tipo_eje, nombre FROM pmd_ejes ORDER BY id`),
       pool.query(
-        `SELECT 'PND' AS origen, id, tipo_eje, nombre
-           FROM pnd_ejes
-          WHERE tipo_eje ILIKE '%transversal%'
-         UNION ALL
-         SELECT 'PED' AS origen, id, tipo_eje, nombre
-           FROM ped_ejes
-          WHERE tipo_eje ILIKE '%transversal%'
-         ORDER BY origen, id`
+        `SELECT 'PMD' AS origen, id, 'Política Transversal' AS tipo_eje, nombre, descripcion, periodo
+           FROM pmd_ejes_transversales
+          WHERE activo = TRUE
+          ORDER BY id`
       ),
       pool.query(`SELECT id, numero, codigo, nombre FROM ods_objetivos ORDER BY numero`),
       pool.query(`SELECT id, tipo_eje, nombre FROM pnd_ejes ORDER BY id`),
@@ -1578,7 +2382,6 @@ exports.catalogosVinculacion = async (req, res) => {
 
 exports.listar = async (req, res) => {
   try {
-    await asegurarColumnas()
     const u = await contextoUsuario(req)
     if (!u) return res.status(401).json({ error: "Usuario no válido." })
 
@@ -1594,6 +2397,7 @@ exports.listar = async (req, res) => {
     }
     if (req.query.anio) add("pp.ejercicio_fiscal = ?", Number(req.query.anio))
     if (req.query.estatus) add("pp.estatus = ?", req.query.estatus)
+    if (req.query.tipo_formato) add("COALESCE(pp.tipo_formato, 'DA') = ?", String(req.query.tipo_formato).toUpperCase())
     if (req.query.q) {
       params.push(`%${String(req.query.q).trim()}%`)
       const p = `$${params.length}`
@@ -1613,15 +2417,34 @@ exports.listar = async (req, res) => {
                 COALESCE(ig.modalidad_programatica, pp.modalidad_programatica) AS modalidad_programatica,
                 COALESCE(ig.instrumento_diseno, pp.instrumento_diseno) AS instrumento_diseno,
                 COALESCE(ig.isd, pp.isd) AS isd,
+                COALESCE(pp.tipo_formato, 'DA') AS tipo_formato,
                 COALESCE(ig.ejercicio_fiscal, pp.ejercicio_fiscal) AS ejercicio_fiscal,
                 COALESCE(ig.estatus, pp.estatus) AS estatus,
                 pp.dependency_id,
                 d.name AS dependencia,
                 COALESCE(ig.unidad_responsable, pp.unidad_responsable) AS unidad_responsable,
                 COALESCE(ig.fecha_elaboracion, pp.fecha_elaboracion) AS fecha_elaboracion,
-                COALESCE(ig.updated_at, pp.updated_at) AS updated_at
+                COALESCE(ig.updated_at, pp.updated_at) AS updated_at,
+                ip.capitulos_gasto AS capitulos_gasto_pre,
+                COALESCE(ip.presupuesto_total, pp.presupuesto_total, 0) AS presupuesto_total,
+                (
+                  1
+                  + CASE WHEN ve.programa_id IS NOT NULL AND (ve.eje_rector IS NOT NULL OR ve.estrategia IS NOT NULL OR ve.ods IS NOT NULL) THEN 1 ELSE 0 END
+                  + CASE WHEN pr.programa_id IS NOT NULL AND (pr.problema_publico_d IS NOT NULL OR pr.justificacion IS NOT NULL) THEN 1 ELSE 0 END
+                  + CASE WHEN ap.programa_id IS NOT NULL AND ap.problema_central IS NOT NULL THEN 1 ELSE 0 END
+                  + CASE WHEN ao.programa_id IS NOT NULL AND ao.objetivo_central IS NOT NULL THEN 1 ELSE 0 END
+                  + CASE WHEN EXISTS (SELECT 1 FROM pp_seleccion_alternativas sa WHERE sa.programa_id = pp.id) THEN 1 ELSE 0 END
+                  + CASE WHEN dp.programa_id IS NOT NULL AND (dp.fin IS NOT NULL OR dp.proposito IS NOT NULL OR dp.poblacion_objetivo IS NOT NULL OR jsonb_array_length(dp.componentes) > 0) THEN 1 ELSE 0 END
+                  + CASE WHEN ip.programa_id IS NOT NULL AND (ip.capitulos_gasto IS NOT NULL OR ip.presupuesto_total > 0) THEN 1 ELSE 0 END
+                )::int AS modulos_completados
            FROM programas_presupuestarios pp
            LEFT JOIN pp_identificacion_general ig ON ig.programa_id = pp.id
+           LEFT JOIN pp_vinculacion_estrategica ve ON ve.programa_id = pp.id
+           LEFT JOIN pp_problema_publico pr ON pr.programa_id = pp.id
+           LEFT JOIN pp_arbolproblemas ap ON ap.programa_id = pp.id
+           LEFT JOIN pp_arbolobjetivos ao ON ao.programa_id = pp.id
+           LEFT JOIN pp_diseno_programa dp ON dp.programa_id = pp.id
+           LEFT JOIN pp_integracion_pre ip ON ip.programa_id = pp.id
            JOIN dependencies d ON d.id = pp.dependency_id
            ${w}
           ORDER BY pp.ejercicio_fiscal DESC, d.name, pp.nombre
@@ -1646,7 +2469,6 @@ exports.listar = async (req, res) => {
 
 exports.obtener = async (req, res) => {
   try {
-    await asegurarColumnas()
     const u = await contextoUsuario(req)
     if (!u) return res.status(401).json({ error: "Usuario no válido." })
 
@@ -1665,7 +2487,6 @@ exports.obtener = async (req, res) => {
 
 
 exports.crear = async (req, res) => {
-  await asegurarColumnas()
   const client = await pool.connect()
   try {
     const u = await contextoUsuario(req)
@@ -1680,6 +2501,11 @@ exports.crear = async (req, res) => {
       campos.dependency_id = u.dependency_id
     }
     if (!ROLES_TODAS_DEPENDENCIAS.includes(u.rol)) campos.estatus = "borrador"
+    if (!campos.tipo_formato) campos.tipo_formato = "DA"
+    if (!campos.instrumento_diseno) {
+      const NOMBRES_ID = { DA: "Diagnóstico Ampliado", DS: "Diagnóstico Simplificado", FT: "Ficha Técnica" }
+      campos.instrumento_diseno = NOMBRES_ID[campos.tipo_formato] || "Diagnóstico Ampliado"
+    }
 
     if (campos.nombre && !campos.clave_programatica) {
       const cat = await pool.query(
@@ -1691,7 +2517,17 @@ exports.crear = async (req, res) => {
 
     const arbolInput = extraerArbolProblemas(req.body)
     const arbolObjInput = extraerArbolObjetivos(req.body)
-    const errores = [...validarCrud(campos, hijos, true), ...validarArbolProblemas(arbolInput), ...validarArbolObjetivos(arbolObjInput)]
+    const selAltInput = extraerSeleccionAlternativas(req.body)
+    const disenoInput = extraerDisenoPrograma(req.body)
+    const intPreInput = extraerIntegracionPre(req.body)
+    const errores = [
+      ...validarCrud(campos, hijos, true),
+      ...validarArbolProblemas(arbolInput),
+      ...validarArbolObjetivos(arbolObjInput),
+      ...validarSeleccionAlternativas(selAltInput),
+      ...validarDisenoPrograma(disenoInput),
+      ...validarIntegracionPre(intPreInput),
+    ]
     if (errores.length) return res.status(400).json({ error: errores[0], errores })
 
     const cols = Object.keys(campos)
@@ -1712,6 +2548,9 @@ exports.crear = async (req, res) => {
     await sincronizarProblemaPublico(client, id, extraerProblemaPublico(req.body), u.id)
     await sincronizarArbolProblemas(client, id, arbolInput, u.id)
     await sincronizarArbolObjetivos(client, id, arbolObjInput, u.id)
+    await sincronizarSeleccionAlternativas(client, id, selAltInput, u.id)
+    await sincronizarDisenoPrograma(client, id, disenoInput, u.id)
+    await sincronizarIntegracionPre(client, id, intPreInput, u.id)
     await guardarHijosCrud(client, id, hijos)
     await client.query("COMMIT")
 
@@ -1726,7 +2565,6 @@ exports.crear = async (req, res) => {
 
 
 exports.actualizar = async (req, res) => {
-  await asegurarColumnas()
   const client = await pool.connect()
   try {
     const u = await contextoUsuario(req)
@@ -1757,7 +2595,17 @@ exports.actualizar = async (req, res) => {
 
     const arbolInput = extraerArbolProblemas(req.body)
     const arbolObjInput = extraerArbolObjetivos(req.body)
-    const errores = [...validarCrud(campos, hijos, false), ...validarArbolProblemas(arbolInput), ...validarArbolObjetivos(arbolObjInput)]
+    const selAltInput = extraerSeleccionAlternativas(req.body)
+    const disenoInput = extraerDisenoPrograma(req.body)
+    const intPreInput = extraerIntegracionPre(req.body)
+    const errores = [
+      ...validarCrud(campos, hijos, false),
+      ...validarArbolProblemas(arbolInput),
+      ...validarArbolObjetivos(arbolObjInput),
+      ...validarSeleccionAlternativas(selAltInput),
+      ...validarDisenoPrograma(disenoInput),
+      ...validarIntegracionPre(intPreInput),
+    ]
     if (errores.length) return res.status(400).json({ error: errores[0], errores })
 
     const cols = Object.keys(campos)
@@ -1777,6 +2625,9 @@ exports.actualizar = async (req, res) => {
     await sincronizarProblemaPublico(client, req.params.id, extraerProblemaPublico(req.body), u.id)
     await sincronizarArbolProblemas(client, req.params.id, arbolInput, u.id)
     await sincronizarArbolObjetivos(client, req.params.id, arbolObjInput, u.id)
+    await sincronizarSeleccionAlternativas(client, req.params.id, selAltInput, u.id)
+    await sincronizarDisenoPrograma(client, req.params.id, disenoInput, u.id)
+    await sincronizarIntegracionPre(client, req.params.id, intPreInput, u.id)
     await guardarHijosCrud(client, req.params.id, hijos)
     await client.query("COMMIT")
 
